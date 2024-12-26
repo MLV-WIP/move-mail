@@ -28,6 +28,15 @@ class MailFolders:
 mailFolders = MailFolders()
 
 
+class Failure:
+    def __init__(self, msgID, folder, err):
+        self.msgID = msgID
+        self.folder = folder
+        self.err = err
+
+failures = [ ]
+
+
 RE_HEADERS = re.compile("([\w-]+):\s*(.+)")
 
 def parseHeaders(data):
@@ -38,7 +47,7 @@ def parseHeaders(data):
             break
         groups = RE_HEADERS.match(line)
         if groups:
-            headers[groups.group(1)] = groups.group(2)
+            headers[groups.group(1).lower()] = groups.group(2)
     return headers
 
 
@@ -79,6 +88,8 @@ for mailbox in data:
         mf = MailFolder(mailboxRoot, mailboxPath)
         mailFolders.add(mf)
 
+messages = 0
+
 for folderName in mailFolders.folders:
     folder = mailFolders.folders[folderName]
     resp, data = M.select(folder.path)
@@ -103,13 +114,43 @@ for folderName in mailFolders.folders:
     
     for msgID in folder.msgIDs:
         resp, data = M.fetch(str(msgID), '(RFC822)')
-        msg = data[0][1].decode("utf-8")
+        try:
+            msg = data[0][1].decode("utf-8")
+        except UnicodeDecodeError:
+            print(f"Can't UTF-8 decode message {folderName}:{msgID}\n{data[0][1]}")
+            failures.append(Failure(msgID, folderName, "utf-8 decode"))
+            time.sleep(1)
+
+            try:
+                msg = data[0][1].decode("utf-16")
+                print("UTF-16 succeeded")
+            except UnicodeDecodeError:
+                print(f"Can't UTF-16 decode message {folderName}:{msgID}\n{data[0][1]}")
+                failures.append(Failure(msgID, folderName, "utf-16 decode"))
+                time.sleep(1)
+
+            continue
         #print(f"Message {msgID}\n{msg}\n")
 
+        # TODO handle UTF-16 strings
         headers = parseHeaders(msg)
-        print(headers)
+        #print(headers)
+        if "message-id" in headers:
+            messageid = headers["message-id"]
+            print(f"{msgID} message-id: {messageid}")
+        if "from" in headers:
+            fromaddr = headers["from"]
+            print(f"{msgID} from: {fromaddr}")
 
-        time.sleep(1)
+        #time.sleep(1)
+
+        messages += 1
 
 M.close()
 M.logout()
+
+
+for failure in failures:
+    print(f"{failure.folder}: {failure.msgID} {failure.err}")
+print(f"Failures: {len(failures)}")
+print(f"messages: {messages}")
