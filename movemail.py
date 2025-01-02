@@ -1,6 +1,6 @@
 #! /usr/local/bin/python3
 
-import sys, re, getpass, time
+import sys, re, getpass, time, uuid
 
 import imaplib
 imaplib._MAXLINE = 10000000
@@ -37,7 +37,17 @@ class Failure:
 failures = [ ]
 
 
-RE_HEADERS = re.compile("([\w-]+):\s*(.+)")
+RE_UID = re.compile("[(]UID +(\d+)")
+
+def parseUID(data):
+    groups = RE_UID.search(data)
+    if groups:
+        uid = groups.group(1)
+        return uid
+    raise f"Unable to parse UID string '{data}'"
+
+
+RE_HEADERS = re.compile("([\w-]+):\s*(.+)$")
 
 def parseHeaders(data):
     headers = { }
@@ -112,24 +122,36 @@ for folderName in mailFolders.folders:
             msgIDset.add(int(msgID))
         folder.msgIDs = sorted(msgIDset)
     
+    msg = ""
     for msgID in folder.msgIDs:
-        resp, data = M.fetch(str(msgID), '(RFC822)')
+        resp, data = M.fetch(str(msgID), '(RFC822 UID)')
+        uid = parseUID(data[0][0].decode("utf-8"))
+        print(f"{msgID} UID: {uid}")
+        #print(f"message: {len(data)} {len(data[0])}\n{data[1]}\n{data[0][0]}\n{data[0][1]}")
         try:
-            msg = data[0][1].decode("utf-8")
+            msg = data[0][1].decode("utf-8", errors="backslashreplace")
         except UnicodeDecodeError:
-            print(f"Can't UTF-8 decode message {folderName}:{msgID}\n{data[0][1]}")
+            print(f"Can't UTF-8 decode message {folderName}: {msgID}")
             failures.append(Failure(msgID, folderName, "utf-8 decode"))
             time.sleep(1)
 
             try:
-                msg = data[0][1].decode("utf-16")
-                print("UTF-16 succeeded")
+                msg = data[0][1].decode("utf-16", errors="backslashreplace")
+                print(f"{msgID} UTF-16 succeeded")
             except UnicodeDecodeError:
-                print(f"Can't UTF-16 decode message {folderName}:{msgID}\n{data[0][1]}")
+                print(f"Can't UTF-16 decode message {folderName}: {msgID}")
                 failures.append(Failure(msgID, folderName, "utf-16 decode"))
                 time.sleep(1)
 
-            continue
+                try:
+                    msg = data[0][1].decode("utf-32", errors="backslashreplace")
+                    print(f"{msgID} UTF-32 succeeded")
+                except UnicodeDecodeError:
+                    print(f"Can't UTF-32 decode message {folderName}: {msgID}")
+                    failures.append(Failure(msgID, folderName, "utf-32 decode"))
+                    time.sleep(1)
+
+                    continue
         #print(f"Message {msgID}\n{msg}\n")
 
         # TODO handle UTF-16 strings
@@ -141,6 +163,17 @@ for folderName in mailFolders.folders:
         if "from" in headers:
             fromaddr = headers["from"]
             print(f"{msgID} from: {fromaddr}")
+        if "date" not in headers:
+            print(f"{msgID} date header missing:")
+            print(f"-----\n{msg}\n-----");
+            for h in headers:
+                print(f"\t{h}: {headers[h]}")
+            sys.exit(-1)
+        datehdr = headers["date"]
+        print(f"{msgID} date: {datehdr}")
+        #print(f"\t{len(headers)} headers")
+        #for h in headers:
+        #    print(f"\t{h}: {headers[h]}")
 
         #time.sleep(1)
 
