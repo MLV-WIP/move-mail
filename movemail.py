@@ -1,9 +1,11 @@
 #! /usr/local/bin/python3
 
-import sys, re, getpass, time, uuid
+import sys, re, getpass, time, uuid, threading
 
 import imaplib
 imaplib._MAXLINE = 10000000
+
+threads = { }
 
 class MailFolder:
     def __init__(self, root, path):
@@ -47,21 +49,57 @@ def parseUID(data):
     raise f"Unable to parse UID string '{data}'"
 
 
-RE_HEADERS = re.compile("([\w-]+):\s*(.+)$")
+RE_HEADER = re.compile("^([\w-]+):\s*(.+)$")
+RE_HEADER_CONT = re.compile("^ +([^\s].*)$")
+RE_FROMHOST_FANCY = re.compile("\<([^@]+)@([^>]+)\>")
+RE_FROMHOST_SIMPLE = re.compile("^([\w\d._-]+)@([\w\d._-]+)$")
 
 def parseHeaders(data):
     headers = { }
+    headername = ""
     lines = data.splitlines(False)
     for line in lines:
         if not line: # body starts after double newline (empty line)
             break
-        groups = RE_HEADERS.match(line)
+        groups = RE_HEADER.match(line)
         if groups:
-            headers[groups.group(1).lower()] = groups.group(2)
+            headername = groups.group(1).lower()
+            headers[headername] = groups.group(2)
+        else:
+            # continuation line?
+            groups = RE_HEADER_CONT.match(line)
+            if groups:
+                # same header as last line
+                headerval = headers[headername]
+                headers[headername] = f"{headerval}\n{line}"
+
+    fromsrc = ""
+    if "from" in headers:
+        fromaddr = headers["from"]
+        groups = RE_FROMHOST_FANCY.search(fromaddr)
+        if groups:
+            fromsrc = groups.group(2)
+        else:
+            groups = RE_FROMHOST_SIMPLE.match(fromaddr)
+            if groups:
+                fromsrc = groups.group(2)
+
+    if "message-id" not in headers:
+        if fromsrc:
+            messageid = f"<{uuid.uuid4()}@{fromsrc}>"
+        else:
+            messageid = f"<{uuid.uuid4()}>"
+        headers["message-id"] = messageid
+        print(f"\tmessage ID: {messageid}")
+
     return headers
 
 
-#restr = """[(](\\\\?(\S+)\s*)+[)]\s*"?([\w/]+)"?\s+(\S+)"""
+#----------------------------------------------------------------------------
+#
+# main
+#
+
 RE_MAILBOX = re.compile("""[(]([^)]+)[)]\s*"?([\w/]+)"?\s+(.+)""")
 
 if len(sys.argv) < 2:
@@ -81,7 +119,6 @@ M.login(username, getpass.getpass())
 
 status, data = M.list()
 print(status)
-#print(data)
 
 if status != "OK":
     print("Error listing mailboxes")
@@ -126,7 +163,7 @@ for folderName in mailFolders.folders:
     for msgID in folder.msgIDs:
         resp, data = M.fetch(str(msgID), '(RFC822 UID)')
         uid = parseUID(data[0][0].decode("utf-8"))
-        print(f"{msgID} UID: {uid}")
+        print(f"\n{msgID} UID: {uid}")
         #print(f"message: {len(data)} {len(data[0])}\n{data[1]}\n{data[0][0]}\n{data[0][1]}")
         try:
             msg = data[0][1].decode("utf-8", errors="backslashreplace")
@@ -157,12 +194,11 @@ for folderName in mailFolders.folders:
         # TODO handle UTF-16 strings
         headers = parseHeaders(msg)
         #print(headers)
-        if "message-id" in headers:
-            messageid = headers["message-id"]
-            print(f"{msgID} message-id: {messageid}")
         if "from" in headers:
             fromaddr = headers["from"]
             print(f"{msgID} from: {fromaddr}")
+        messageid = headers["message-id"]
+        print(f"{msgID} message-id: {messageid}")
         if "date" not in headers:
             print(f"{msgID} date header missing:")
             print(f"-----\n{msg}\n-----");
