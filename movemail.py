@@ -5,7 +5,6 @@ import sys, re, getpass, time, uuid, threading
 import imaplib
 imaplib._MAXLINE = 10000000
 
-threads = { }
 
 class MailFolder:
     def __init__(self, root, path):
@@ -164,7 +163,6 @@ for folderName in mailFolders.folders:
         resp, data = M.fetch(str(msgID), '(RFC822 UID)')
         uid = parseUID(data[0][0].decode("utf-8"))
         print(f"\n{msgID} UID: {uid}")
-        #print(f"message: {len(data)} {len(data[0])}\n{data[1]}\n{data[0][0]}\n{data[0][1]}")
         try:
             msg = data[0][1].decode("utf-8", errors="backslashreplace")
         except UnicodeDecodeError:
@@ -189,11 +187,8 @@ for folderName in mailFolders.folders:
                     time.sleep(1)
 
                     continue
-        #print(f"Message {msgID}\n{msg}\n")
 
-        # TODO handle UTF-16 strings
         headers = parseHeaders(msg)
-        #print(headers)
         if "from" in headers:
             fromaddr = headers["from"]
             print(f"{msgID} from: {fromaddr}")
@@ -204,14 +199,8 @@ for folderName in mailFolders.folders:
             print(f"-----\n{msg}\n-----");
             for h in headers:
                 print(f"\t{h}: {headers[h]}")
-            sys.exit(-1)
         datehdr = headers["date"]
         print(f"{msgID} date: {datehdr}")
-        #print(f"\t{len(headers)} headers")
-        #for h in headers:
-        #    print(f"\t{h}: {headers[h]}")
-
-        #time.sleep(1)
 
         messages += 1
 
