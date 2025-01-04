@@ -1,6 +1,6 @@
 #! /usr/local/bin/python3
 
-import sys, re, getpass, time, uuid, threading
+import sys, re, getpass, signal, uuid, email
 
 import imaplib
 imaplib._MAXLINE = 10000000
@@ -48,56 +48,51 @@ def parseUID(data):
     raise f"Unable to parse UID string '{data}'"
 
 
-RE_HEADER = re.compile("^([\w-]+):\s*(.+)$")
-RE_HEADER_CONT = re.compile("^ +([^\s].*)$")
-RE_FROMHOST_FANCY = re.compile("\<([^@]+)@([^>]+)\>")
-RE_FROMHOST_SIMPLE = re.compile("^([\w\d._-]+)@([\w\d._-]+)$")
+RE_ADDRHOST = re.compile("([^@]+)@([^>]+)")
 
-def parseHeaders(data):
-    headers = { }
-    headername = ""
-    lines = data.splitlines(False)
-    for line in lines:
-        if not line: # body starts after double newline (empty line)
-            break
-        groups = RE_HEADER.match(line)
+def getMessageID(msg):
+    messageid = msg.get("message-id")
+    if messageid:
+        return messageid, False
+
+    fromhost = ""
+    fromaddr = msg.get("from")
+    if fromaddr:
+        name, emailaddr = email.utils.parseaddr(fromaddr)
+        groups = RE_ADDRHOST.match(emailaddr)
         if groups:
-            headername = groups.group(1).lower()
-            headers[headername] = groups.group(2)
-        else:
-            # continuation line?
-            groups = RE_HEADER_CONT.match(line)
-            if groups:
-                # same header as last line
-                headerval = headers[headername]
-                headers[headername] = f"{headerval}\n{line}"
+            fromhost = groups.group(2)
 
-    fromsrc = ""
-    if "from" in headers:
-        fromaddr = headers["from"]
-        groups = RE_FROMHOST_FANCY.search(fromaddr)
-        if groups:
-            fromsrc = groups.group(2)
-        else:
-            groups = RE_FROMHOST_SIMPLE.match(fromaddr)
-            if groups:
-                fromsrc = groups.group(2)
+    if fromhost:
+        messageid = f"<{uuid.uuid4()}@{fromhost}>"
+    else:
+        messageid = f"<{uuid.uuid4()}>"
 
-    if "message-id" not in headers:
-        if fromsrc:
-            messageid = f"<{uuid.uuid4()}@{fromsrc}>"
-        else:
-            messageid = f"<{uuid.uuid4()}>"
-        headers["message-id"] = messageid
-        print(f"\tmessage ID: {messageid}")
+    msg.add_header("message-id", messageid)
+    print(f"\tgenerated message ID: {messageid}")
 
-    return headers
+    return messageid, True
+
+
+def finish():
+    print("\n\n------------")
+    for failure in failures:
+        print(f"{failure.folder}: {failure.msgID} {failure.err}")
+    print(f"Failures: {len(failures)}")
+    print(f"messages: {messages}")
+
+
+def ctrlcHandler(sig, frame):
+    finish()
+    sys.exit(0)
 
 
 #----------------------------------------------------------------------------
 #
 # main
 #
+
+signal.signal(signal.SIGINT, ctrlcHandler)
 
 RE_MAILBOX = re.compile("""[(]([^)]+)[)]\s*"?([\w/]+)"?\s+(.+)""")
 
@@ -162,32 +157,36 @@ for folderName in mailFolders.folders:
     for msgID in folder.msgIDs:
         resp, data = M.fetch(str(msgID), '(RFC822 UID)')
         uid = parseUID(data[0][0].decode("utf-8"))
-        print(f"\n{msgID} UID: {uid}")
-        try:
-            msg = data[0][1].decode("utf-8", errors="backslashreplace")
-        except UnicodeDecodeError:
-            print(f"Can't UTF-8 decode message {folderName}: {msgID}")
-            failures.append(Failure(msgID, folderName, "utf-8 decode"))
-            time.sleep(1)
+        print(f"{msgID} UID: {uid}")
 
-            try:
-                msg = data[0][1].decode("utf-16", errors="backslashreplace")
-                print(f"{msgID} UTF-16 succeeded")
-            except UnicodeDecodeError:
-                print(f"Can't UTF-16 decode message {folderName}: {msgID}")
-                failures.append(Failure(msgID, folderName, "utf-16 decode"))
-                time.sleep(1)
+        msg = email.message_from_bytes(data[0][1])
+        if not isinstance(msg, email.message.Message):
+            print("Incorrect mail type")
+            failures += Failure(msgID, folder.fullPath(), f"Incorrect mail type: {type(msg)}")
+            continue
+        
+        messageid, created = getMessageID(msg)
+        print(f"\tmessage-id: {messageid}")
+        if created:
+            failures += Failure(msgID, folder.fullPath(), f"Created missing message ID, {messageid}")
 
-                try:
-                    msg = data[0][1].decode("utf-32", errors="backslashreplace")
-                    print(f"{msgID} UTF-32 succeeded")
-                except UnicodeDecodeError:
-                    print(f"Can't UTF-32 decode message {folderName}: {msgID}")
-                    failures.append(Failure(msgID, folderName, "utf-32 decode"))
-                    time.sleep(1)
+        if msg.is_multipart():
+            print("\tmultipart message")
 
+            for part in msg.walk():
+                if part.get_content_maintype() == 'multipart':
+                    continue
+                if part.get('Content-Disposition') is None:
                     continue
 
+                filename = part.get_filename()
+                content_type = part.get_content_type()
+
+                print(f"\tpart type: {content_type}")
+                if filename:
+                    print(f"\t\tpart name: {filename}")
+
+        """
         headers = parseHeaders(msg)
         if "from" in headers:
             fromaddr = headers["from"]
@@ -201,14 +200,11 @@ for folderName in mailFolders.folders:
                 print(f"\t{h}: {headers[h]}")
         datehdr = headers["date"]
         print(f"{msgID} date: {datehdr}")
+        """
 
         messages += 1
 
 M.close()
 M.logout()
 
-
-for failure in failures:
-    print(f"{failure.folder}: {failure.msgID} {failure.err}")
-print(f"Failures: {len(failures)}")
-print(f"messages: {messages}")
+finish()
