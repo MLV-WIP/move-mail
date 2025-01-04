@@ -74,7 +74,7 @@ def getMessageID(msg):
     return messageid, True
 
 
-def finish():
+def summarize():
     print("\n\n------------")
     for failure in failures:
         print(f"{failure.folder}: {failure.msgID} {failure.err}")
@@ -83,8 +83,8 @@ def finish():
 
 
 def ctrlcHandler(sig, frame):
-    finish()
-    sys.exit(0)
+    summarize()
+    print("------------\n\n")
 
 
 #----------------------------------------------------------------------------
@@ -162,13 +162,13 @@ for folderName in mailFolders.folders:
         msg = email.message_from_bytes(data[0][1])
         if not isinstance(msg, email.message.Message):
             print("Incorrect mail type")
-            failures += Failure(msgID, folder.fullPath(), f"Incorrect mail type: {type(msg)}")
+            failures.append(Failure(msgID, folder.fullPath(), f"Incorrect mail type: {type(msg)}"))
             continue
         
         messageid, created = getMessageID(msg)
         print(f"\tmessage-id: {messageid}")
         if created:
-            failures += Failure(msgID, folder.fullPath(), f"Created missing message ID, {messageid}")
+            failures.append(Failure(msgID, folder.fullPath(), f"Created missing message ID, {messageid}"))
 
         if msg.is_multipart():
             print("\tmultipart message")
@@ -186,25 +186,9 @@ for folderName in mailFolders.folders:
                 if filename:
                     print(f"\t\tpart name: {filename}")
 
-        """
-        headers = parseHeaders(msg)
-        if "from" in headers:
-            fromaddr = headers["from"]
-            print(f"{msgID} from: {fromaddr}")
-        messageid = headers["message-id"]
-        print(f"{msgID} message-id: {messageid}")
-        if "date" not in headers:
-            print(f"{msgID} date header missing:")
-            print(f"-----\n{msg}\n-----");
-            for h in headers:
-                print(f"\t{h}: {headers[h]}")
-        datehdr = headers["date"]
-        print(f"{msgID} date: {datehdr}")
-        """
-
         messages += 1
 
 M.close()
 M.logout()
 
-finish()
+summarize()
