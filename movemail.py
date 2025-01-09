@@ -1,15 +1,20 @@
 #! /usr/local/bin/python3
 
-import sys, re, getpass, signal, uuid, email
+import sys, os, re, getpass, signal, uuid, email, hashlib
 
-import imaplib
-imaplib._MAXLINE = 10000000
+from imap_tools import MailBox, MailBoxTls, MailMessage, AND, UidRange, H
+
+from pymongo import MongoClient
+
+
+DATA_FILE_PATH = '/Volumes/storage/save/michaelv/mailstore/msgs'
 
 
 class MailFolder:
     def __init__(self, root, path):
         self.root = root
         self.path = path
+        self.dbID = None
         self.msgIDs = [ ]
     
     def fullPath(self):
@@ -51,27 +56,26 @@ def parseUID(data):
 RE_ADDRHOST = re.compile("([^@]+)@([^>]+)")
 
 def getMessageID(msg):
-    messageid = msg.get("message-id")
-    if messageid:
-        return messageid, False
+    if 'message-id' not in msg.headers:
+        fromname = ""
+        fromhost = ""
+        if msg.from_:
+            groups = RE_ADDRHOST.match(msg.from_)
+            if groups:
+                fromname = groups.group(1)
+                fromhost = groups.group(2)
 
-    fromhost = ""
-    fromaddr = msg.get("from")
-    if fromaddr:
-        name, emailaddr = email.utils.parseaddr(fromaddr)
-        groups = RE_ADDRHOST.match(emailaddr)
-        if groups:
-            fromhost = groups.group(2)
+        subjstr = f"{msg.date:%Y%m%d_%H%M%S} {fromname} {msg.subject}"
+        subjhash = hashlib.sha1(subjstr.encode()).hexdigest()
+        messageid = f"<{subjhash}@{fromhost}>"
 
-    if fromhost:
-        messageid = f"<{uuid.uuid4()}@{fromhost}>"
-    else:
-        messageid = f"<{uuid.uuid4()}>"
+        msg.headers['message-id'] = messageid
+        print(f"\tgenerated message ID: {messageid}")
 
-    msg.add_header("message-id", messageid)
-    print(f"\tgenerated message ID: {messageid}")
-
-    return messageid, True
+        return messageid, True
+    
+    messageid = msg.headers['message-id']
+    return messageid, False
 
 
 def summarize():
@@ -108,87 +112,114 @@ else:
 
 print(f"mail server: {mailServer}, username: {username}")
 
-M = imaplib.IMAP4_SSL(host=mailServer)
-M.login(username, getpass.getpass())
-
-status, data = M.list()
-print(status)
-
-if status != "OK":
-    print("Error listing mailboxes")
-    sys.exit(1)
-
-for mailbox in data:
-    m = mailbox.decode("utf-8")
-    groups = RE_MAILBOX.match(m)
-    if groups:
-        control = groups.group(1)
-        mailboxRoot = groups.group(2)
-        mailboxPath = groups.group(3)
-
-        mf = MailFolder(mailboxRoot, mailboxPath)
-        mailFolders.add(mf)
+# Connect to MongoDB
+client = MongoClient()
+db = client['email']
+email_collection = db['mail']
+folder_collection = db['folder']
 
 messages = 0
 
-for folderName in mailFolders.folders:
-    folder = mailFolders.folders[folderName]
-    resp, data = M.select(folder.path)
-    if resp != "OK":
-        print(f"Error selecting mailbox {folderName}")
-        continue
-    print(f"{folder.path}: {data}")
+with MailBox(mailServer).login(username, getpass.getpass()) as mailbox:
+    for f in mailbox.folder.list():
+        print(f)
 
-    resp, data = M.search(None, 'ALL')
-    print(f"search {resp}: {folder.path}")
-    if resp != "OK":
-        print(f"Error searching mailbox {folderName}")
-        continue
+        mf = MailFolder(f.delim, f.name)
+        mailFolders.add(mf)
 
-    msgs = data[0].decode("utf-8")
-    if msgs:
-        msgIDset = set()
-        for msgID in msgs.split(' '):
-            # convert text message IDs to ints
-            msgIDset.add(int(msgID))
-        folder.msgIDs = sorted(msgIDset)
-    
-    msg = ""
-    for msgID in folder.msgIDs:
-        resp, data = M.fetch(str(msgID), '(RFC822 UID)')
-        uid = parseUID(data[0][0].decode("utf-8"))
-        print(f"{msgID} UID: {uid}")
+    for folderName in mailFolders.folders:
+        folder = mailFolders.folders[folderName]
+        mailbox.folder.set(folder.path)
+        stat = mailbox.folder.status()
+        print(f"{folder.path}: {stat}")
 
-        msg = email.message_from_bytes(data[0][1])
-        if not isinstance(msg, email.message.Message):
-            print("Incorrect mail type")
-            failures.append(Failure(msgID, folder.fullPath(), f"Incorrect mail type: {type(msg)}"))
+        if not folder.dbID:
+            result = folder_collection.find_one({ 'name': folder.path })
+            print(f"\tFolder find result: {result}")
+            if result:
+                folder.dbID = result['_id']
+            else:
+                folder_doc = {
+                    'name': folder.path,
+                    'delim': folder.root,
+                    'flags': ''
+                }
+                result = folder_collection.insert_one(folder_doc)
+                folder.dbID = result.inserted_id
+                print(f"\tFolder insert result: {result}")
+
+        if folder.path in [ 'Archive' 'INBOX/archive' 'Deleted Messages' ]:
+            print(f"Skipping folder {folder.path}")
             continue
-        
-        messageid, created = getMessageID(msg)
-        print(f"\tmessage-id: {messageid}")
-        if created:
-            failures.append(Failure(msgID, folder.fullPath(), f"Created missing message ID, {messageid}"))
 
-        if msg.is_multipart():
-            print("\tmultipart message")
+        for msg in mailbox.fetch():
+            print(f"Msg UID: {msg.uid}, folder: {folder.path}, date: {msg.date}, subj: '{msg.subject}', len: {len(msg.text or msg.html)}")
 
-            for part in msg.walk():
-                if part.get_content_maintype() == 'multipart':
-                    continue
-                if part.get('Content-Disposition') is None:
-                    continue
+            messageid, created = getMessageID(msg)
+            print(f"\tmessage-id: {messageid}")
+            if created:
+                failures.append(Failure(msg.uid, folder.fullPath(), f"Created missing message ID, {messageid}"))
 
-                filename = part.get_filename()
-                content_type = part.get_content_type()
+            # find by message-id
+            msg_rec = email_collection.find_one({ 'message-id': messageid })
+            if msg_rec:
+                print(f"\tExisting record found: {msg_rec['_id']} (by message-id)")
+                #if folder.path != msg_rec['folder_name']:
+                #    print(f"\t\tFolder mismatch: {folder.path}, {msg_rec['folder_name']}")
+                #    failures.append(Failure(msg.uid, folder.fullPath(), f"Mismatch folder name: {msg_rec['folder_name']}"))
+                #if msg.uid != msg_rec['source_uid']:
+                #    print(f"\t\tSource UID mismatch: {msg.uid}, {msg_rec['source_uid']}")
+                #    print(f"mail record headers: {msg.headers}")
+                #    print(f"database record headers: {msg_rec['folder_name']} {msg_rec['source_uid']} {msg_rec['date']} {msg_rec['from']} {msg_rec['subject']}")
+                #    failures.append(Failure(msg.uid, folder.fullPath(), f"Mismatch UID: {msg_rec['source_uid']}"))
+            else:
+                # if that didn't work, try folder/uid
+                msg_rec = email_collection.find_one({ 'folder_name': folder.path, 'source_uid': msg.uid })
+                if msg_rec:
+                    print(f"\tExisting record found: {msg_rec['_id']} (by folder/uid)")
+                else:
+                    from_addr = { }
+                    if msg.from_values:
+                        from_addr['name'] = msg.from_values.name
+                        from_addr['email'] = msg.from_values.email
 
-                print(f"\tpart type: {content_type}")
-                if filename:
-                    print(f"\t\tpart name: {filename}")
+                    to_addrs = [ ]
+                    for toaddr in msg.to_values:
+                        to_addrs.append({ 'name': toaddr.name, 'email': toaddr.email })
 
-        messages += 1
+                    msg_doc = {
+                        'folder_name': folder.path,
+                        'source_uid': msg.uid,
+                        'message-id': messageid,
+                        'from': from_addr,
+                        'to': to_addrs,
+                        'date': msg.date,
+                        'subject': msg.subject
+                    }
 
-M.close()
-M.logout()
+                    raw_msg = msg.obj.as_bytes()
+                    if len(raw_msg) > 1 * 1024 * 1024:
+                        # large message and/or attachments; save to file
+                        filestr = f"{messageid} {msg.date:%Y%m%d_%H%M%S}"
+                        filename = f"{hashlib.sha1(filestr.encode()).hexdigest()}.eml"
+                        filepath = f"{DATA_FILE_PATH}/{filename}"
+
+                        if os.path.exists(filepath):
+                            print(f"\tFilename conflict with existing file")
+                            failures.append(Failure(msg.uid, folder.fullPath(), f"Filename conflict {filename}"))
+
+                        f = open(filepath, "wb")
+                        f.write(raw_msg)
+                        f.close()
+
+                        msg_doc['message_file'] = filename
+                    else:
+                        msg_doc['raw_message'] = raw_msg
+
+                    result = email_collection.insert_one(msg_doc)
+                    #print(f"\tInsert result: {result}")
+
+            messages += 1
+
 
 summarize()
