@@ -7,6 +7,7 @@ from imap_tools import MailBox, MailMessage
 
 if len(sys.argv) < 2:
     print(f"Invalid number of args: {len(sys.argv) - 1}")
+    print(f"usage: {sys.argv[0]} <mail-server> <username>")
     sys.exit(1)
 
 mailServer = sys.argv[1]
@@ -34,6 +35,6 @@ with MailBox(mailServer).login(username, getpass.getpass()) as mailbox:
 
         if msg.attachments:
             print("\t\thas attachments")
-            
+
         for att in msg.attachments:
             print(f"\t\tattachement: {att.content_type}")

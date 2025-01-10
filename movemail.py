@@ -102,6 +102,7 @@ RE_MAILBOX = re.compile("""[(]([^)]+)[)]\s*"?([\w/]+)"?\s+(.+)""")
 
 if len(sys.argv) < 2:
     print(f"Invalid number of args: {len(sys.argv) - 1}")
+    print(f"usage: {sys.argv[0]} <mail-server> <username>")
     sys.exit(1)
 
 mailServer = sys.argv[1]
@@ -148,7 +149,7 @@ with MailBox(mailServer).login(username, getpass.getpass()) as mailbox:
                 folder.dbID = result.inserted_id
                 print(f"\tFolder insert result: {result}")
 
-        if folder.path in [ 'Archive' 'INBOX/archive' 'Deleted Messages' ]:
+        if folder.path in [ 'Deleted Messages', 'Ads', 'Web Forms' ]:
             print(f"Skipping folder {folder.path}")
             continue
 
