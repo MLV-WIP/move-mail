@@ -1,40 +1,56 @@
 #! /usr/local/bin/python3
 
-import sys, getpass
+import sys, getpass, argparse
 
 from imap_tools import MailBox, MailMessage
 
 
-if len(sys.argv) < 2:
-    print(f"Invalid number of args: {len(sys.argv) - 1}")
-    print(f"usage: {sys.argv[0]} <mail-server> <username>")
-    sys.exit(1)
+args = None
 
-mailServer = sys.argv[1]
-if len(sys.argv) > 2:
-    username = sys.argv[2]
+def parseArgs():
+    parser = argparse.ArgumentParser(description="IMAP4 mail exporter/importer")
+    parser.add_argument("-e", "--exportserver", help="Mail server IP or hostname from which to export mail; mail will be stored in local database")
+    parser.add_argument("-i", "--importserver", help="Mail server IP or hostname to import mail into; mail will be retrieved from local database")
+    parser.add_argument("-u", "--user", help="Username of mailbox user", required=True)
+
+    global args
+    args = parser.parse_args()
+
+    if not args.exportserver and not args.importserver:
+        print("Export server or import server must be specified")
+        parser.print_help()
+        sys.exit(1)
+
+parseArgs()
+
+
+if args.user:
+    username = args.user
 else:
     username = getpass.getuser()
 
-print(f"mail server: {mailServer}, username: {username}")
+for mailServer in [ args.exportserver, args.importserver ]:
+    if not mailServer:
+        continue
+    print(f"mail server: {mailServer}, username: {username}")
 
-with MailBox(mailServer).login(username, getpass.getpass()) as mailbox:
-    for f in mailbox.folder.list():
-        print(f)
+    with MailBox(mailServer).login(username, getpass.getpass()) as mailbox:
+        for f in mailbox.folder.list():
+            print(f)
 
-        mailbox.folder.set(f.name)
-        stat = mailbox.folder.status()
-        print(f"\t{stat}")
+            mailbox.folder.set(f.name)
+            stat = mailbox.folder.status()
+            print(f"\t{stat}")
 
-    mailbox.folder.set("INBOX")
-    for msg in mailbox.fetch():
-        print(f"Msg UID: {msg.uid}, date: {msg.date}, subj: '{msg.subject}', len: {len(msg.text or msg.html)}")
+        mailbox.folder.set("INBOX")
+        for msg in mailbox.fetch():
+            print(f"Msg UID: {msg.uid}, date: {msg.date}, subj: '{msg.subject}', len: {len(msg.text or msg.html)}")
 
-        msgID = msg.headers['message-id']
-        print(f"\t{msg.from_}; {msgID}")
+            msgID = msg.headers['message-id']
+            print(f"\t{msg.from_}; {msgID}")
 
-        if msg.attachments:
-            print("\t\thas attachments")
+            if msg.attachments:
+                print("\t\thas attachments")
 
-        for att in msg.attachments:
-            print(f"\t\tattachement: {att.content_type}")
+            for att in msg.attachments:
+                print(f"\t\tattachement: {att.content_type}")

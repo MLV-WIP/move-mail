@@ -1,8 +1,8 @@
 #! /usr/local/bin/python3
 
-import sys, os, re, getpass, signal, uuid, email, hashlib
+import sys, os, re, getpass, signal, uuid, email, hashlib, argparse
 
-from imap_tools import MailBox, MailBoxTls, MailMessage, AND, UidRange, H
+from imap_tools import MailBox, MailBoxFolderManager, MailBoxTls, MailMessage, AND, UidRange, H
 
 from pymongo import MongoClient
 
@@ -27,9 +27,20 @@ class MailFolder:
 class MailFolders:
     def __init__(self):
         self.folders = { }
-    
+
     def add(self, folder):
-        self.folders[folder.fullPath()] = folder
+        self.folders[folder.path] = folder
+
+    def clear(self):
+        self.folders.clear()
+
+    def find(self, folder_name):
+        search_folder_name = folder_name.lower()
+        for k in self.folders.keys():
+            search_key = k.lower()
+            if search_key == search_folder_name:
+                return self.folders[k]
+        return None
 
 mailFolders = MailFolders()
 
@@ -74,7 +85,7 @@ def getMessageID(msg):
 
         return messageid, True
     
-    messageid = msg.headers['message-id']
+    messageid = msg.headers['message-id'][0].strip()
     return messageid, False
 
 
@@ -83,7 +94,7 @@ def summarize():
     for failure in failures:
         print(f"{failure.folder}: {failure.msgID} {failure.err}")
     print(f"Failures: {len(failures)}")
-    print(f"messages: {messages}")
+    print(f"messages: {message_count}")
 
 
 def ctrlcHandler(sig, frame):
@@ -91,136 +102,277 @@ def ctrlcHandler(sig, frame):
     print("------------\n\n")
 
 
+def safeUsername(user):
+    safe = user.replace('@', '_').replace('$', '_').replace('.', '_')
+    return safe.lower()
+
+
 #----------------------------------------------------------------------------
 #
 # main
 #
 
-signal.signal(signal.SIGINT, ctrlcHandler)
+args = None
 
-RE_MAILBOX = re.compile("""[(]([^)]+)[)]\s*"?([\w/]+)"?\s+(.+)""")
+def parseArgs():
+    parser = argparse.ArgumentParser(description="IMAP4 mail exporter/importer")
+    parser.add_argument("-e", "--exportserver", help="Mail server IP or hostname from which to export mail; mail will be stored in local database")
+    parser.add_argument("-i", "--importserver", help="Mail server IP or hostname to import mail into; mail will be retrieved from local database")
+    parser.add_argument("-u", "--user", help="Username of mailbox user", required=True)
 
-if len(sys.argv) < 2:
-    print(f"Invalid number of args: {len(sys.argv) - 1}")
-    print(f"usage: {sys.argv[0]} <mail-server> <username>")
-    sys.exit(1)
+    global args
+    args = parser.parse_args()
 
-mailServer = sys.argv[1]
-if len(sys.argv) > 2:
-    username = sys.argv[2]
-else:
-    username = getpass.getuser()
+    if not args.exportserver and not args.importserver:
+        print("Export server or import server must be specified")
+        parser.print_help()
+        sys.exit(1)
 
-print(f"mail server: {mailServer}, username: {username}")
+parseArgs()
+
+username = args.user
+userpass = getpass.getpass()
+
+
+safe_username = safeUsername(username)
+DATA_FILE_PATH = f"{DATA_FILE_PATH}/{safe_username}"
 
 # Connect to MongoDB
+database_name = f"email_{safe_username}"
 client = MongoClient()
-db = client['email']
+db = client[database_name]
 email_collection = db['mail']
 folder_collection = db['folder']
 
-messages = 0
 
-with MailBox(mailServer).login(username, getpass.getpass()) as mailbox:
-    for f in mailbox.folder.list():
-        print(f)
+#signal.signal(signal.SIGINT, ctrlcHandler)
 
-        mf = MailFolder(f.delim, f.name)
-        mailFolders.add(mf)
 
-    for folderName in mailFolders.folders:
-        folder = mailFolders.folders[folderName]
-        mailbox.folder.set(folder.path)
-        stat = mailbox.folder.status()
-        print(f"{folder.path}: {stat}")
+#----------------------------------------------------------------------------
+#
+# export mail FROM mail server TO database
+#
 
-        if not folder.dbID:
-            result = folder_collection.find_one({ 'name': folder.path })
-            print(f"\tFolder find result: {result}")
-            if result:
-                folder.dbID = result['_id']
-            else:
-                folder_doc = {
-                    'name': folder.path,
-                    'delim': folder.root,
-                    'flags': ''
-                }
-                result = folder_collection.insert_one(folder_doc)
-                folder.dbID = result.inserted_id
-                print(f"\tFolder insert result: {result}")
+if args.exportserver:
+    mailServer = args.exportserver
 
-        if folder.path in [ 'Deleted Messages', 'Ads', 'Web Forms' ]:
-            print(f"Skipping folder {folder.path}")
-            continue
+    print(f"EXPORT mail server: {mailServer}, username: {username}")
 
-        for msg in mailbox.fetch():
-            print(f"Msg UID: {msg.uid}, folder: {folder.path}, date: {msg.date}, subj: '{msg.subject}', len: {len(msg.text or msg.html)}")
+    global message_count
+    message_count = 0
 
-            messageid, created = getMessageID(msg)
-            print(f"\tmessage-id: {messageid}")
-            if created:
-                failures.append(Failure(msg.uid, folder.fullPath(), f"Created missing message ID, {messageid}"))
+    with MailBox(mailServer).login(username, userpass) as mailbox:
+        for f in mailbox.folder.list():
+            print(f)
 
-            # find by message-id
-            msg_rec = email_collection.find_one({ 'message-id': messageid })
-            if msg_rec:
-                print(f"\tExisting record found: {msg_rec['_id']} (by message-id)")
-                #if folder.path != msg_rec['folder_name']:
-                #    print(f"\t\tFolder mismatch: {folder.path}, {msg_rec['folder_name']}")
-                #    failures.append(Failure(msg.uid, folder.fullPath(), f"Mismatch folder name: {msg_rec['folder_name']}"))
-                #if msg.uid != msg_rec['source_uid']:
-                #    print(f"\t\tSource UID mismatch: {msg.uid}, {msg_rec['source_uid']}")
-                #    print(f"mail record headers: {msg.headers}")
-                #    print(f"database record headers: {msg_rec['folder_name']} {msg_rec['source_uid']} {msg_rec['date']} {msg_rec['from']} {msg_rec['subject']}")
-                #    failures.append(Failure(msg.uid, folder.fullPath(), f"Mismatch UID: {msg_rec['source_uid']}"))
-            else:
-                # if that didn't work, try folder/uid
-                msg_rec = email_collection.find_one({ 'folder_name': folder.path, 'source_uid': msg.uid })
-                if msg_rec:
-                    print(f"\tExisting record found: {msg_rec['_id']} (by folder/uid)")
+            mf = MailFolder(f.delim, f.name)
+            mailFolders.add(mf)
+
+        for folderName in mailFolders.folders:
+            folder = mailFolders.folders[folderName]
+            mailbox.folder.set(folder.path)
+            stat = mailbox.folder.status()
+            print(f"{folder.path}: {stat}")
+
+            if not folder.dbID:
+                result = folder_collection.find_one({ 'name': folder.path })
+                print(f"\tFolder find result: {result}")
+                if result:
+                    folder.dbID = result['_id']
                 else:
-                    from_addr = { }
-                    if msg.from_values:
-                        from_addr['name'] = msg.from_values.name
-                        from_addr['email'] = msg.from_values.email
-
-                    to_addrs = [ ]
-                    for toaddr in msg.to_values:
-                        to_addrs.append({ 'name': toaddr.name, 'email': toaddr.email })
-
-                    msg_doc = {
-                        'folder_name': folder.path,
-                        'source_uid': msg.uid,
-                        'message-id': messageid,
-                        'from': from_addr,
-                        'to': to_addrs,
-                        'date': msg.date,
-                        'subject': msg.subject
+                    folder_doc = {
+                        'name': folder.path,
+                        'delim': folder.root,
+                        'flags': ''
                     }
+                    result = folder_collection.insert_one(folder_doc)
+                    folder.dbID = result.inserted_id
+                    print(f"\tFolder insert result: {result}")
 
-                    raw_msg = msg.obj.as_bytes()
-                    if len(raw_msg) > 1 * 1024 * 1024:
-                        # large message and/or attachments; save to file
-                        filestr = f"{messageid} {msg.date:%Y%m%d_%H%M%S}"
-                        filename = f"{hashlib.sha1(filestr.encode()).hexdigest()}.eml"
-                        filepath = f"{DATA_FILE_PATH}/{filename}"
+            if folder.path in [ 'Deleted Messages', 'Ads', 'Web Forms' ]:
+                print(f"Skipping folder {folder.path}")
+                continue
 
-                        if os.path.exists(filepath):
-                            print(f"\tFilename conflict with existing file")
-                            failures.append(Failure(msg.uid, folder.fullPath(), f"Filename conflict {filename}"))
+            for msg in mailbox.fetch():
+                print(f"Msg UID: {msg.uid}, folder: {folder.path}, date: {msg.date}, subj: '{msg.subject}', len: {len(msg.text or msg.html)}")
 
-                        f = open(filepath, "wb")
-                        f.write(raw_msg)
-                        f.close()
+                messageid, created = getMessageID(msg)
+                print(f"\tmessage-id: {messageid}")
+                if created:
+                    failures.append(Failure(msg.uid, folder.fullPath(), f"Created missing message ID, {messageid}"))
 
-                        msg_doc['message_file'] = filename
+                # find by message-id
+                msg_rec = email_collection.find_one({ 'message-id': messageid })
+                if msg_rec:
+                    print(f"\tExisting record found: {msg_rec['_id']} (by message-id)")
+                    #if folder.path != msg_rec['folder_name']:
+                    #    print(f"\t\tFolder mismatch: {folder.path}, {msg_rec['folder_name']}")
+                    #    failures.append(Failure(msg.uid, folder.fullPath(), f"Mismatch folder name: {msg_rec['folder_name']}"))
+                    #if msg.uid != msg_rec['source_uid']:
+                    #    print(f"\t\tSource UID mismatch: {msg.uid}, {msg_rec['source_uid']}")
+                    #    print(f"mail record headers: {msg.headers}")
+                    #    print(f"database record headers: {msg_rec['folder_name']} {msg_rec['source_uid']} {msg_rec['date']} {msg_rec['from']} {msg_rec['subject']}")
+                    #    failures.append(Failure(msg.uid, folder.fullPath(), f"Mismatch UID: {msg_rec['source_uid']}"))
+                else:
+                    # if that didn't work, try folder/uid
+                    msg_rec = email_collection.find_one({ 'folder_name': folder.path, 'source_uid': msg.uid })
+                    if msg_rec:
+                        print(f"\tExisting record found: {msg_rec['_id']} (by folder/uid)")
                     else:
-                        msg_doc['raw_message'] = raw_msg
+                        from_addr = { }
+                        if msg.from_values:
+                            from_addr['name'] = msg.from_values.name
+                            from_addr['email'] = msg.from_values.email
 
-                    result = email_collection.insert_one(msg_doc)
-                    #print(f"\tInsert result: {result}")
+                        to_addrs = [ ]
+                        for toaddr in msg.to_values:
+                            to_addrs.append({ 'name': toaddr.name, 'email': toaddr.email })
 
-            messages += 1
+                        msg_doc = {
+                            'folder_name': folder.path,
+                            'source_uid': msg.uid,
+                            'message-id': messageid,
+                            'from': from_addr,
+                            'to': to_addrs,
+                            'date': msg.date,
+                            'subject': msg.subject
+                        }
+
+                        raw_msg = msg.obj.as_bytes()
+                        if len(raw_msg) > 1 * 1024 * 1024:
+                            # large message and/or attachments; save to file
+                            filestr = f"{messageid} {msg.date:%Y%m%d_%H%M%S}"
+                            filename = f"{hashlib.sha1(filestr.encode()).hexdigest()}.eml"
+                            filepath = f"{DATA_FILE_PATH}/{filename}"
+
+                            if os.path.exists(filepath):
+                                print(f"\tFilename conflict with existing file")
+                                failures.append(Failure(msg.uid, folder.fullPath(), f"Filename conflict {filename}"))
+
+                            f = open(filepath, "wb")
+                            f.write(raw_msg)
+                            f.close()
+
+                            msg_doc['message_file'] = filename
+                        else:
+                            msg_doc['raw_message'] = raw_msg
+
+                        result = email_collection.insert_one(msg_doc)
+                        #print(f"\tInsert result: {result}")
+
+                message_count += 1
+
+    summarize()
+
+mailFolders.clear()
 
 
-summarize()
+#----------------------------------------------------------------------------
+#
+# import mail TO mail server FROM database
+#
+
+RE_NEW_UID = re.compile('^\[ *(\w+) +(\d+) +(\d+) *\]')
+
+if args.importserver:
+    mailServer = args.importserver
+
+    print(f"IMPORT mail server: {mailServer}, username: {username}")
+
+    message_count = 0
+    message_count_inserted = 0
+
+    with MailBox(mailServer).login(username, userpass) as mailbox:
+        folder_manager = MailBoxFolderManager(mailbox)
+
+        for f in mailbox.folder.list():
+            print(f)
+
+            mf = MailFolder(f.delim, f.name)
+            mailFolders.add(mf)
+
+        messages = email_collection.find()
+        for db_msg in messages:
+            #if message_count >= 10:
+            #    print(f"aborting export at {message_count} messages")
+            #    sys.exit(0)
+
+            folder_name = db_msg['folder_name']
+
+            mail_folder = mailFolders.find(folder_name)
+            if not mail_folder:
+                print(f"'{folder_name}' not found on mail server; creating")
+
+                folder_parts = folder_name.split('/')
+                current_path = ''
+
+                for part in folder_parts:
+                    current_path = f"{current_path}/{part}" if current_path else part  # Build the current path
+
+                    if not mailFolders.find(current_path):
+                        folder_manager.create(current_path)
+                        print(f"Created folder: '{current_path}'")
+                        mailFolders.add(MailFolder('/', current_path))
+
+            mailbox.folder.set(folder_name)
+            stat = mailbox.folder.status()
+            print(f"{folder_name}: {stat}")
+
+            messageid = db_msg['message-id'].strip()
+            print(f"({message_count})", db_msg['folder_name'], db_msg['source_uid'], messageid, db_msg['subject'])
+
+            found_on_server = False
+            if 'dest_uid' in db_msg:
+                dest_uid = db_msg['dest_uid']
+
+                criteria = AND(uid=dest_uid)
+                find_msgs = mailbox.fetch(criteria, headers_only=True)
+
+                found_on_server = False
+                for find_msg in find_msgs:
+                    print(f"\tfound dest UID: {find_msg.uid}, src UID: {db_msg['source_uid']}, message-id {find_msg.headers['message-id']} (by dest_uid)")
+                    found_on_server = True
+                    break
+
+            if not found_on_server:
+                criteria = AND(header=H('Message-ID', messageid))
+                find_msgs = mailbox.fetch(criteria, headers_only=True)
+
+                for find_msg in find_msgs:
+                    print(f"\tfound UID: {find_msg.uid}, message-id {find_msg.headers['message-id']} (by message-id)")
+                    # found a message with this message-id
+                    found_on_server = True
+                    break
+
+            if found_on_server:
+                print(f"\tmessage already exists on server")
+                message_count += 1
+                continue
+
+            if 'message_file' in db_msg:
+                print(f"\treading message from {db_msg['message_file']}")
+                filepath = f"{DATA_FILE_PATH}/{db_msg['message_file']}"
+                msg_file = open(filepath, "rb")
+                msg_bytes = msg_file.read()
+                msg_file.close()
+
+                msg = MailMessage.from_bytes(msg_bytes)
+            else:
+                msg = MailMessage.from_bytes(db_msg['raw_message'])
+
+            print(f"\t Msg folder: {folder_name}, date: {msg.date}, subj: '{msg.subject}', len: {len(msg.text or msg.html)}")
+
+            print(f"\tcreating message on server")
+            result_data = mailbox.append(folder=folder_name, message=msg)
+            result = result_data[1][0].decode()
+            groups = RE_NEW_UID.match(result)
+            new_uid = groups.group(3)
+
+            email_collection.update_one({ '_id': db_msg['_id']}, { "$set": { 'dest_uid': new_uid } })
+            message_count_inserted += 1
+
+            message_count += 1
+
+    summarize()
+    print(f"messages inserted: {message_count_inserted}")
+
