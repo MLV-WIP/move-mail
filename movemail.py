@@ -1,6 +1,6 @@
 #! /usr/local/bin/python3
 
-import sys, os, re, getpass, signal, uuid, email, hashlib, argparse
+import sys, os, re, getpass, signal, uuid, email, hashlib, argparse, datetime
 
 from imap_tools import MailBox, MailBoxFolderManager, MailBoxTls, MailMessage, AND, UidRange, H
 
@@ -119,6 +119,8 @@ def parseArgs():
     parser.add_argument("-e", "--exportserver", help="Mail server IP or hostname from which to export mail; mail will be stored in local database")
     parser.add_argument("-i", "--importserver", help="Mail server IP or hostname to import mail into; mail will be retrieved from local database")
     parser.add_argument("-u", "--user", help="Username of mailbox user", required=True)
+    parser.add_argument("-w", "--week", help="Get mail from the past week", action="store_true")
+    parser.add_argument("-m", "--month", help="Get mail from the past month", action="store_true")
 
     global args
     args = parser.parse_args()
@@ -127,6 +129,14 @@ def parseArgs():
         print("Export server or import server must be specified")
         parser.print_help()
         sys.exit(1)
+    
+    if args.month:
+        print("Querying records from the past 31 days")
+    if args.week:
+        print("Querying records from the past week")
+        if args.month:
+            print("week and month arguments are mutually exclusive")
+            sys.exit(1)
 
 parseArgs()
 
@@ -161,6 +171,15 @@ if args.exportserver:
     global message_count
     message_count = 0
 
+    if args.month:
+        lastMonth = datetime.datetime.now() - datetime.timedelta(days=31)
+        query = AND(date_gte=lastMonth.date())
+    elif args.week:
+        lastWeek = datetime.datetime.now() - datetime.timedelta(weeks=1)
+        query = AND(date_gte=lastWeek.date())
+    else:
+        query = AND(all=True)
+
     with MailBox(mailServer).login(username, userpass) as mailbox:
         for f in mailbox.folder.list():
             print(f)
@@ -189,11 +208,11 @@ if args.exportserver:
                     folder.dbID = result.inserted_id
                     print(f"\tFolder insert result: {result}")
 
-            if folder.path in [ 'Deleted Messages', 'Ads', 'Web Forms' ]:
+            if folder.path.lower() in [ 'deleted messages', 'trash', 'ads', 'web forms' ]:
                 print(f"Skipping folder {folder.path}")
                 continue
 
-            for msg in mailbox.fetch():
+            for msg in mailbox.fetch(query):
                 print(f"Msg UID: {msg.uid}, folder: {folder.path}, date: {msg.date}, subj: '{msg.subject}', len: {len(msg.text or msg.html)}")
 
                 messageid, created = getMessageID(msg)
@@ -238,7 +257,10 @@ if args.exportserver:
                             'subject': msg.subject
                         }
 
-                        raw_msg = msg.obj.as_bytes()
+                        try:
+                            raw_msg = msg.obj.as_bytes()
+                        except UnicodeEncodeError:
+                            raw_msg = str(msg.obj).encode(errors="backslashreplace")
                         if len(raw_msg) > 1 * 1024 * 1024:
                             # large message and/or attachments; save to file
                             filestr = f"{messageid} {msg.date:%Y%m%d_%H%M%S}"
@@ -282,6 +304,15 @@ if args.importserver:
     message_count = 0
     message_count_inserted = 0
 
+    if args.month:
+        lastMonth = datetime.datetime.now() - datetime.timedelta(days=31)
+        query = { "date": {"$gt": lastMonth} }
+    elif args.week:
+        lastWeek = datetime.datetime.now() - datetime.timedelta(weeks=1)
+        query = { "date": {"$gt": lastWeek} }
+    else:
+        query = { }
+
     with MailBox(mailServer).login(username, userpass) as mailbox:
         folder_manager = MailBoxFolderManager(mailbox)
 
@@ -291,13 +322,21 @@ if args.importserver:
             mf = MailFolder(f.delim, f.name)
             mailFolders.add(mf)
 
-        messages = email_collection.find()
+        messages = email_collection.find(query)
         for db_msg in messages:
             #if message_count >= 10:
             #    print(f"aborting export at {message_count} messages")
             #    sys.exit(0)
 
             folder_name = db_msg['folder_name']
+
+            messageid = db_msg['message-id'].strip()
+            print(f"({message_count})", db_msg['folder_name'], db_msg['source_uid'], messageid, db_msg['subject'])
+
+            if 'dest_uid' in db_msg:
+                print(f"\tmessage already exists on server")
+                message_count += 1
+                continue
 
             mail_folder = mailFolders.find(folder_name)
             if not mail_folder:
@@ -318,9 +357,7 @@ if args.importserver:
             stat = mailbox.folder.status()
             print(f"{folder_name}: {stat}")
 
-            messageid = db_msg['message-id'].strip()
-            print(f"({message_count})", db_msg['folder_name'], db_msg['source_uid'], messageid, db_msg['subject'])
-
+            """ deprecated:
             found_on_server = False
             if 'dest_uid' in db_msg:
                 dest_uid = db_msg['dest_uid']
@@ -348,6 +385,7 @@ if args.importserver:
                 print(f"\tmessage already exists on server")
                 message_count += 1
                 continue
+            """
 
             if 'message_file' in db_msg:
                 print(f"\treading message from {db_msg['message_file']}")
