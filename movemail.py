@@ -29,7 +29,7 @@ class MailFolders:
         self.folders = { }
 
     def add(self, folder):
-        self.folders[folder.path] = folder
+        self.folders[folder.path.lower()] = folder
 
     def clear(self):
         self.folders.clear()
@@ -141,9 +141,6 @@ def parseArgs():
 parseArgs()
 
 username = args.user
-userpass = getpass.getpass()
-
-
 safe_username = safeUsername(username)
 DATA_FILE_PATH = f"{DATA_FILE_PATH}/{safe_username}"
 
@@ -180,6 +177,7 @@ if args.exportserver:
     else:
         query = AND(all=True)
 
+    userpass = getpass.getpass()
     with MailBox(mailServer).login(username, userpass) as mailbox:
         for f in mailbox.folder.list():
             print(f)
@@ -187,7 +185,12 @@ if args.exportserver:
             mf = MailFolder(f.delim, f.name)
             mailFolders.add(mf)
 
-        for folderName in mailFolders.folders:
+        folderNames = list(mailFolders.folders.keys())
+        # make sure inbox comes first
+        folderNames.remove('inbox')
+        folderNames.insert(0, 'inbox')
+
+        for folderName in folderNames:
             folder = mailFolders.folders[folderName]
             mailbox.folder.set(folder.path)
             stat = mailbox.folder.status()
@@ -208,7 +211,7 @@ if args.exportserver:
                     folder.dbID = result.inserted_id
                     print(f"\tFolder insert result: {result}")
 
-            if folder.path.lower() in [ 'deleted messages', 'trash', 'ads', 'web forms' ]:
+            if folder.path.lower() in [ 'deleted messages', 'trash', 'ads', 'web forms', 'inbox/archive' ]:
                 print(f"Skipping folder {folder.path}")
                 continue
 
@@ -253,7 +256,7 @@ if args.exportserver:
                             'message-id': messageid,
                             'from': from_addr,
                             'to': to_addrs,
-                            'date': msg.date,
+                            'date': msg.date.astimezone(tz=datetime.timezone.utc),
                             'subject': msg.subject
                         }
 
@@ -303,6 +306,7 @@ if args.importserver:
 
     message_count = 0
     message_count_inserted = 0
+    last_folder_name = ""
 
     if args.month:
         lastMonth = datetime.datetime.now() - datetime.timedelta(days=31)
@@ -313,6 +317,7 @@ if args.importserver:
     else:
         query = { }
 
+    userpass = getpass.getpass()
     with MailBox(mailServer).login(username, userpass) as mailbox:
         folder_manager = MailBoxFolderManager(mailbox)
 
@@ -338,54 +343,26 @@ if args.importserver:
                 message_count += 1
                 continue
 
-            mail_folder = mailFolders.find(folder_name)
-            if not mail_folder:
-                print(f"'{folder_name}' not found on mail server; creating")
+            if folder_name != last_folder_name:
+                last_folder_name = folder_name
+                mail_folder = mailFolders.find(folder_name)
+                if not mail_folder:
+                    print(f"'{folder_name}' not found on mail server; creating")
 
-                folder_parts = folder_name.split('/')
-                current_path = ''
+                    folder_parts = folder_name.split('/')
+                    current_path = ''
 
-                for part in folder_parts:
-                    current_path = f"{current_path}/{part}" if current_path else part  # Build the current path
+                    for part in folder_parts:
+                        current_path = f"{current_path}/{part}" if current_path else part  # Build the current path
 
-                    if not mailFolders.find(current_path):
-                        folder_manager.create(current_path)
-                        print(f"Created folder: '{current_path}'")
-                        mailFolders.add(MailFolder('/', current_path))
+                        if not mailFolders.find(current_path):
+                            folder_manager.create(current_path)
+                            print(f"Created folder: '{current_path}'")
+                            mailFolders.add(MailFolder('/', current_path))
 
-            mailbox.folder.set(folder_name)
-            stat = mailbox.folder.status()
-            print(f"{folder_name}: {stat}")
-
-            """ deprecated:
-            found_on_server = False
-            if 'dest_uid' in db_msg:
-                dest_uid = db_msg['dest_uid']
-
-                criteria = AND(uid=dest_uid)
-                find_msgs = mailbox.fetch(criteria, headers_only=True)
-
-                found_on_server = False
-                for find_msg in find_msgs:
-                    print(f"\tfound dest UID: {find_msg.uid}, src UID: {db_msg['source_uid']}, message-id {find_msg.headers['message-id']} (by dest_uid)")
-                    found_on_server = True
-                    break
-
-            if not found_on_server:
-                criteria = AND(header=H('Message-ID', messageid))
-                find_msgs = mailbox.fetch(criteria, headers_only=True)
-
-                for find_msg in find_msgs:
-                    print(f"\tfound UID: {find_msg.uid}, message-id {find_msg.headers['message-id']} (by message-id)")
-                    # found a message with this message-id
-                    found_on_server = True
-                    break
-
-            if found_on_server:
-                print(f"\tmessage already exists on server")
-                message_count += 1
-                continue
-            """
+                mailbox.folder.set(folder_name)
+                stat = mailbox.folder.status()
+                print(f"{folder_name}: {stat}")
 
             if 'message_file' in db_msg:
                 print(f"\treading message from {db_msg['message_file']}")
@@ -397,11 +374,21 @@ if args.importserver:
                 msg = MailMessage.from_bytes(msg_bytes)
             else:
                 msg = MailMessage.from_bytes(db_msg['raw_message'])
+            
+            date_aware = msg.date.astimezone(tz=datetime.timezone.utc)
 
-            print(f"\t Msg folder: {folder_name}, date: {msg.date}, subj: '{msg.subject}', len: {len(msg.text or msg.html)}")
+            print(f"\t Msg folder: {folder_name}, date: {date_aware}, subj: '{msg.subject}', len: {len(msg.text or msg.html)}")
 
             print(f"\tcreating message on server")
-            result_data = mailbox.append(folder=folder_name, message=msg)
+            try:
+                result_data = mailbox.append(folder=folder_name, message=msg, dt=date_aware)
+            except UnicodeEncodeError as e:
+                print(f"Exception saving message: {e}")
+                failures.append(Failure(db_msg['source_uid'], folder_name,
+                    f"Unicode encode exception saving message to mail server: {e}: '{msg.subject}'"))
+                message_count += 1
+                continue
+
             result = result_data[1][0].decode()
             groups = RE_NEW_UID.match(result)
             new_uid = groups.group(3)
