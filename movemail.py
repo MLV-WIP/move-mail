@@ -257,7 +257,8 @@ if args.exportserver:
                             'from': from_addr,
                             'to': to_addrs,
                             'date': msg.date.astimezone(tz=datetime.timezone.utc),
-                            'subject': msg.subject
+                            'subject': msg.subject,
+                            'flags': msg.flags
                         }
 
                         try:
@@ -381,7 +382,7 @@ if args.importserver:
 
             print(f"\tcreating message on server")
             try:
-                result_data = mailbox.append(folder=folder_name, message=msg, dt=date_aware)
+                result_data = mailbox.append(folder=folder_name, message=msg, dt=date_aware, flag_set=db_msg['flags'])
             except UnicodeEncodeError as e:
                 print(f"Exception saving message: {e}")
                 failures.append(Failure(db_msg['source_uid'], folder_name,
