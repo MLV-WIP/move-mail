@@ -1,6 +1,6 @@
 #! /usr/local/bin/python3
 
-import sys, os, re, getpass, signal, uuid, email, hashlib, argparse, datetime
+import sys, os, re, getpass, signal, uuid, email, hashlib, argparse, datetime, imaplib
 
 from imap_tools import MailBox, MailBoxFolderManager, MailBoxTls, MailMessage, AND, UidRange, H
 
@@ -94,12 +94,16 @@ def summarize():
     for failure in failures:
         print(f"{failure.folder}: {failure.msgID} {failure.err}")
     print(f"Failures: {len(failures)}")
-    print(f"messages: {message_count}")
+    print(f"messages seen: {message_count}")
+    print(f"duplicates: {message_count_dup}")
+    print(f"moved (large): {message_count_file}")
+    print(f"moved (small): {message_count_db}")
 
 
 def ctrlcHandler(sig, frame):
     summarize()
     print("------------\n\n")
+    sys.exit(0)
 
 
 def safeUsername(user):
@@ -152,7 +156,7 @@ email_collection = db['mail']
 folder_collection = db['folder']
 
 
-#signal.signal(signal.SIGINT, ctrlcHandler)
+signal.signal(signal.SIGINT, ctrlcHandler)
 
 
 #----------------------------------------------------------------------------
@@ -167,6 +171,9 @@ if args.exportserver:
 
     global message_count
     message_count = 0
+    message_count_dup = 0
+    message_count_file = 0
+    message_count_db = 0
 
     if args.month:
         lastMonth = datetime.datetime.now() - datetime.timedelta(days=31)
@@ -211,7 +218,7 @@ if args.exportserver:
                     folder.dbID = result.inserted_id
                     print(f"\tFolder insert result: {result}")
 
-            if folder.path.lower() in [ 'deleted messages', 'trash', 'ads', 'web forms', 'inbox/archive' ]:
+            if folder.path.lower() in [ 'deleted messages', 'trash', 'junk', 'ads', 'web forms', 'inbox/archive' ]:
                 print(f"Skipping folder {folder.path}")
                 continue
 
@@ -223,23 +230,22 @@ if args.exportserver:
                 if created:
                     failures.append(Failure(msg.uid, folder.fullPath(), f"Created missing message ID, {messageid}"))
 
-                # find by message-id
-                msg_rec = email_collection.find_one({ 'message-id': messageid })
+                msg_rec = email_collection.find_one({ 'folder_name': folder.path, 'source_uid': msg.uid })
                 if msg_rec:
-                    print(f"\tExisting record found: {msg_rec['_id']} (by message-id)")
-                    #if folder.path != msg_rec['folder_name']:
-                    #    print(f"\t\tFolder mismatch: {folder.path}, {msg_rec['folder_name']}")
-                    #    failures.append(Failure(msg.uid, folder.fullPath(), f"Mismatch folder name: {msg_rec['folder_name']}"))
-                    #if msg.uid != msg_rec['source_uid']:
-                    #    print(f"\t\tSource UID mismatch: {msg.uid}, {msg_rec['source_uid']}")
-                    #    print(f"mail record headers: {msg.headers}")
-                    #    print(f"database record headers: {msg_rec['folder_name']} {msg_rec['source_uid']} {msg_rec['date']} {msg_rec['from']} {msg_rec['subject']}")
-                    #    failures.append(Failure(msg.uid, folder.fullPath(), f"Mismatch UID: {msg_rec['source_uid']}"))
+                    print(f"\tExisting record found: {msg_rec['_id']} (by folder/uid)")
+                    message_count_dup += 1
+                    message_count += 1
+                    continue
                 else:
-                    # if that didn't work, try folder/uid
-                    msg_rec = email_collection.find_one({ 'folder_name': folder.path, 'source_uid': msg.uid })
-                    if msg_rec:
-                        print(f"\tExisting record found: {msg_rec['_id']} (by folder/uid)")
+                    # no folder/UID match; check other fields for duplicate
+                    msg_dup = email_collection.find_one({ 'message-id': messageid })
+                    if msg_dup:
+                        # found a duplicate by message-id; check other fields for true dup
+                        if msg_dup['date'] == msg.date and msg_dup['subject'] == msg.subject and msg_dup['from']['email'] == msg.from_:
+                            print(f"\tExisting record found: {msg_rec['_id']} (by message-id)")
+                            message_count_dup += 1
+                            message_count += 1
+                            continue
                     else:
                         from_addr = { }
                         if msg.from_values:
@@ -280,8 +286,10 @@ if args.exportserver:
                             f.close()
 
                             msg_doc['message_file'] = filename
+                            message_count_file += 1
                         else:
                             msg_doc['raw_message'] = raw_msg
+                            message_count_db += 1
 
                         result = email_collection.insert_one(msg_doc)
                         #print(f"\tInsert result: {result}")
@@ -307,6 +315,9 @@ if args.importserver:
 
     message_count = 0
     message_count_inserted = 0
+    message_count_dup = 0
+    message_count_db = 0
+    message_count_file = 0
     last_folder_name = ""
 
     if args.month:
@@ -342,6 +353,7 @@ if args.importserver:
             if 'dest_uid' in db_msg:
                 print(f"\tmessage already exists on server")
                 message_count += 1
+                message_count_dup += 1
                 continue
 
             if folder_name != last_folder_name:
@@ -367,6 +379,7 @@ if args.importserver:
 
             if 'message_file' in db_msg:
                 print(f"\treading message from {db_msg['message_file']}")
+                message_count_file += 1
                 filepath = f"{DATA_FILE_PATH}/{db_msg['message_file']}"
                 msg_file = open(filepath, "rb")
                 msg_bytes = msg_file.read()
@@ -374,6 +387,7 @@ if args.importserver:
 
                 msg = MailMessage.from_bytes(msg_bytes)
             else:
+                message_count_db += 1
                 msg = MailMessage.from_bytes(db_msg['raw_message'])
             
             date_aware = msg.date.astimezone(tz=datetime.timezone.utc)
@@ -382,13 +396,20 @@ if args.importserver:
 
             print(f"\tcreating message on server")
             try:
-                result_data = mailbox.append(folder=folder_name, message=msg, dt=date_aware, flag_set=db_msg['flags'])
+                flags = db_msg['flags']
+                if "\\Recent" in flags:
+                    flags.remove("\\Recent")
+
+                result_data = mailbox.append(folder=folder_name, message=msg, dt=date_aware, flag_set=flags)
             except UnicodeEncodeError as e:
                 print(f"Exception saving message: {e}")
                 failures.append(Failure(db_msg['source_uid'], folder_name,
                     f"Unicode encode exception saving message to mail server: {e}: '{msg.subject}'"))
                 message_count += 1
                 continue
+            except:
+                print(f"flags: {db_msg['flags']}")
+                raise
 
             result = result_data[1][0].decode()
             groups = RE_NEW_UID.match(result)
