@@ -69,19 +69,28 @@ RE_ADDRHOST = re.compile("([^@]+)@([^>]+)")
 def getMessageID(msg):
     if 'message-id' not in msg.headers:
         fromname = ""
+        fromaddr = ""
         fromhost = ""
-        if msg.from_:
-            groups = RE_ADDRHOST.match(msg.from_)
+        if msg.from_values:
+            fromname = msg.from_values.name
+            fromemail = msg.from_values.email
+            groups = RE_ADDRHOST.match(fromemail)
             if groups:
-                fromname = groups.group(1)
+                fromaddr = groups.group(1)
                 fromhost = groups.group(2)
 
-        subjstr = f"{msg.date:%Y%m%d_%H%M%S} {fromname} {msg.subject}"
+        subjstr = f"{msg.date:%Y%m%d_%H%M%S} {fromname} {fromaddr} {msg.subject}"
         subjhash = hashlib.sha1(subjstr.encode()).hexdigest()
         messageid = f"<{subjhash}@{fromhost}>"
 
         msg.headers['message-id'] = messageid
-        print(f"\tgenerated message ID: {messageid}")
+        print(f"\tgenerated message ID: {messageid} from {subjstr}@{fromhost}")
+        failures.append(Failure(msg.uid, 'NA', f"Created missing message ID, {messageid} from '{fromname}' '{subjstr}@{fromhost}'"))
+
+        if not fromname or not msg.subject or not msg.date or not subjhash or not fromaddr or not fromhost:
+            summarize()
+            if not fromname and not fromaddr:
+                raise Exception("EXITING WITH STRANGE MESSAGE-ID")
 
         return messageid, True
     
@@ -109,6 +118,13 @@ def ctrlcHandler(sig, frame):
 def safeUsername(user):
     safe = user.replace('@', '_').replace('$', '_').replace('.', '_')
     return safe.lower()
+
+
+def printMailMsg(msg, folder):
+    print(f"\t\tUID: {msg.uid}, folder: {folder}, date: {msg.date}, from: {msg.from_}, subj: '{msg.subject}'")
+
+def printDBMsg(msg, folder):
+    print(f"\t\tUID: {msg['source_uid']}, folder: {folder}, date: {msg['date']}, from: {msg['from']}, subj: '{msg['subject']}'")
 
 
 #----------------------------------------------------------------------------
@@ -230,69 +246,97 @@ if args.exportserver:
                 if created:
                     failures.append(Failure(msg.uid, folder.fullPath(), f"Created missing message ID, {messageid}"))
 
+                is_dup = False
                 msg_rec = email_collection.find_one({ 'folder_name': folder.path, 'source_uid': msg.uid })
                 if msg_rec:
                     print(f"\tExisting record found: {msg_rec['_id']} (by folder/uid)")
-                    message_count_dup += 1
-                    message_count += 1
-                    continue
+                    #printMailMsg(msg, folder.path)
+                    #printDBMsg(msg_rec, folder.path)
+                    is_dup = True
                 else:
                     # no folder/UID match; check other fields for duplicate
                     msg_dup = email_collection.find_one({ 'message-id': messageid })
                     if msg_dup:
                         # found a duplicate by message-id; check other fields for true dup
+                        printMailMsg(msg, folder.path)
+                        printDBMsg(msg_dup, folder.path)
                         if msg_dup['date'] == msg.date and msg_dup['subject'] == msg.subject and msg_dup['from']['email'] == msg.from_:
-                            print(f"\tExisting record found: {msg_rec['_id']} (by message-id)")
+                            print(f"\tExisting record found: {msg_dup['_id']} (by message-id)")
+                            is_dup = True
+
+                try:
+                    raw_msg = msg.obj.as_bytes()
+                except UnicodeEncodeError:
+                    raw_msg = str(msg.obj).encode(errors="backslashreplace")
+                msg_hash = hashlib.sha3_512(raw_msg).hexdigest()
+                msg_rec = email_collection.find_one({ 'msg_hash': msg_hash })
+                if msg_rec and not is_dup:
+                    print(f"\tExisting record found: {msg_rec['_id']} (by message hash)")
+                    printMailMsg(msg, folder.path)
+                    printDBMsg(msg_rec, folder.path)
+                    is_dup = True
+
+                if is_dup:
+                    message_count_dup += 1
+                    message_count += 1
+                    continue
+                else:
+                    from_addr = { }
+                    if msg.from_values:
+                        from_addr['name'] = msg.from_values.name
+                        from_addr['email'] = msg.from_values.email
+
+                    to_addrs = [ ]
+                    for toaddr in msg.to_values:
+                        to_addrs.append({ 'name': toaddr.name, 'email': toaddr.email })
+
+                    msg_doc = {
+                        'folder_name': folder.path,
+                        'source_uid': msg.uid,
+                        'message-id': messageid,
+                        'from': from_addr,
+                        'to': to_addrs,
+                        'date': msg.date.astimezone(tz=datetime.timezone.utc),
+                        'subject': msg.subject,
+                        'flags': msg.flags,
+                        'msg_hash': msg_hash
+                    }
+
+                    if len(raw_msg) > 1 * 1024 * 1024:
+                        # large message and/or attachments; save to file
+                        filestr = f"{messageid} {msg.date:%Y%m%d_%H%M%S}"
+                        filename = f"{hashlib.sha1(filestr.encode()).hexdigest()}.eml"
+                        filepath = f"{DATA_FILE_PATH}/{filename}"
+
+                        if os.path.exists(filepath):
+                            print(f"\tFilename conflict with existing file")
+                            failures.append(Failure(msg.uid, folder.fullPath(), f"Filename conflict {filename}"))
+
+                        f = open(filepath, "wb")
+                        f.write(raw_msg)
+                        f.close()
+
+                        msg_doc['message_file'] = filename
+
+                        #XXX TODO: skip if message file already in collection
+                        msg_rec = email_collection.find_one({ 'message_file': filename })
+                        if msg_rec:
+                            print(f"\tExisting record found: {msg_rec['_id']} (by message filename)")
+                            printMailMsg(msg, folder.path)
+                            printDBMsg(msg_rec, folder.path)
+                            is_dup = True
                             message_count_dup += 1
                             message_count += 1
-                            continue
+                            raise Exception("duplicate filename found after passing other dup checks")
+                            #continue
+
+                        message_count_file += 1
                     else:
-                        from_addr = { }
-                        if msg.from_values:
-                            from_addr['name'] = msg.from_values.name
-                            from_addr['email'] = msg.from_values.email
+                        msg_doc['raw_message'] = raw_msg
+                        message_count_db += 1
 
-                        to_addrs = [ ]
-                        for toaddr in msg.to_values:
-                            to_addrs.append({ 'name': toaddr.name, 'email': toaddr.email })
-
-                        msg_doc = {
-                            'folder_name': folder.path,
-                            'source_uid': msg.uid,
-                            'message-id': messageid,
-                            'from': from_addr,
-                            'to': to_addrs,
-                            'date': msg.date.astimezone(tz=datetime.timezone.utc),
-                            'subject': msg.subject,
-                            'flags': msg.flags
-                        }
-
-                        try:
-                            raw_msg = msg.obj.as_bytes()
-                        except UnicodeEncodeError:
-                            raw_msg = str(msg.obj).encode(errors="backslashreplace")
-                        if len(raw_msg) > 1 * 1024 * 1024:
-                            # large message and/or attachments; save to file
-                            filestr = f"{messageid} {msg.date:%Y%m%d_%H%M%S}"
-                            filename = f"{hashlib.sha1(filestr.encode()).hexdigest()}.eml"
-                            filepath = f"{DATA_FILE_PATH}/{filename}"
-
-                            if os.path.exists(filepath):
-                                print(f"\tFilename conflict with existing file")
-                                failures.append(Failure(msg.uid, folder.fullPath(), f"Filename conflict {filename}"))
-
-                            f = open(filepath, "wb")
-                            f.write(raw_msg)
-                            f.close()
-
-                            msg_doc['message_file'] = filename
-                            message_count_file += 1
-                        else:
-                            msg_doc['raw_message'] = raw_msg
-                            message_count_db += 1
-
-                        result = email_collection.insert_one(msg_doc)
-                        #print(f"\tInsert result: {result}")
+                    result = email_collection.insert_one(msg_doc)
+                    #print(f"\tInsert result: {result}")
 
                 message_count += 1
 
@@ -341,10 +385,6 @@ if args.importserver:
 
         messages = email_collection.find(query)
         for db_msg in messages:
-            #if message_count >= 10:
-            #    print(f"aborting export at {message_count} messages")
-            #    sys.exit(0)
-
             folder_name = db_msg['folder_name']
 
             messageid = db_msg['message-id'].strip()
