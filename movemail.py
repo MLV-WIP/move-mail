@@ -46,10 +46,14 @@ mailFolders = MailFolders()
 
 
 class Failure:
+    outfile = None
+
     def __init__(self, msgID, folder, err):
         self.msgID = msgID
         self.folder = folder
         self.err = err
+
+        print(f"{self.folder}: {self.msgID} {self.err}", file=Failure.outfile)
 
 failures = [ ]
 
@@ -88,9 +92,8 @@ def getMessageID(msg):
         failures.append(Failure(msg.uid, 'NA', f"Created missing message ID, {messageid} from '{fromname}' '{subjstr}@{fromhost}'"))
 
         if not fromname or not msg.subject or not msg.date or not subjhash or not fromaddr or not fromhost:
-            summarize()
-            if not fromname and not fromaddr:
-                raise Exception("EXITING WITH STRANGE MESSAGE-ID")
+            failures.append(Failure(msg.uid, 'NA', f"Not enough information to create message ID"))
+            return None, True
 
         return messageid, True
     
@@ -163,6 +166,7 @@ parseArgs()
 username = args.user
 safe_username = safeUsername(username)
 DATA_FILE_PATH = f"{DATA_FILE_PATH}/{safe_username}"
+Failure.outfile = open(f"./failures_{safe_username}.txt", "wt")
 
 # Connect to MongoDB
 database_name = f"email_{safe_username}"
@@ -242,6 +246,11 @@ if args.exportserver:
                 print(f"Msg UID: {msg.uid}, folder: {folder.path}, date: {msg.date}, subj: '{msg.subject}', len: {len(msg.text or msg.html)}")
 
                 messageid, created = getMessageID(msg)
+                if not messageid:
+                    # message does not contain enough information to uniquely identify it
+                    # could be a mal-formed message
+                    continue
+
                 print(f"\tmessage-id: {messageid}")
                 if created:
                     failures.append(Failure(msg.uid, folder.fullPath(), f"Created missing message ID, {messageid}"))
@@ -264,17 +273,18 @@ if args.exportserver:
                             print(f"\tExisting record found: {msg_dup['_id']} (by message-id)")
                             is_dup = True
 
-                try:
-                    raw_msg = msg.obj.as_bytes()
-                except UnicodeEncodeError:
-                    raw_msg = str(msg.obj).encode(errors="backslashreplace")
-                msg_hash = hashlib.sha3_512(raw_msg).hexdigest()
-                msg_rec = email_collection.find_one({ 'msg_hash': msg_hash })
-                if msg_rec and not is_dup:
-                    print(f"\tExisting record found: {msg_rec['_id']} (by message hash)")
-                    printMailMsg(msg, folder.path)
-                    printDBMsg(msg_rec, folder.path)
-                    is_dup = True
+                if not is_dup:
+                    try:
+                        raw_msg = msg.obj.as_bytes()
+                    except UnicodeEncodeError:
+                        raw_msg = str(msg.obj).encode(errors="backslashreplace")
+                    msg_hash = hashlib.sha3_512(raw_msg).hexdigest()
+                    msg_rec = email_collection.find_one({ 'msg_hash': msg_hash })
+                    if msg_rec and not is_dup:
+                        print(f"\tExisting record found: {msg_rec['_id']} (by message hash) {msg_hash}")
+                        printMailMsg(msg, folder.path)
+                        printDBMsg(msg_rec, folder.path)
+                        is_dup = True
 
                 if is_dup:
                     message_count_dup += 1
@@ -327,8 +337,7 @@ if args.exportserver:
                             is_dup = True
                             message_count_dup += 1
                             message_count += 1
-                            raise Exception("duplicate filename found after passing other dup checks")
-                            #continue
+                            continue
 
                         message_count_file += 1
                     else:
