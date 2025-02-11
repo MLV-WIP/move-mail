@@ -314,8 +314,7 @@ if args.exportserver:
 
                     if len(raw_msg) > 1 * 1024 * 1024:
                         # large message and/or attachments; save to file
-                        filestr = f"{messageid} {msg.date:%Y%m%d_%H%M%S}"
-                        filename = f"{hashlib.sha1(filestr.encode()).hexdigest()}.eml"
+                        filename = f"{msg_hash}.eml"
                         filepath = f"{DATA_FILE_PATH}/{filename}"
 
                         if os.path.exists(filepath):
