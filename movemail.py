@@ -110,6 +110,7 @@ def summarize():
     print(f"duplicates: {message_count_dup}")
     print(f"moved (large): {message_count_file}")
     print(f"moved (small): {message_count_db}")
+    print(f"messages previously seen: {message_count_seen}")
 
 
 def ctrlcHandler(sig, frame):
@@ -194,6 +195,7 @@ if args.exportserver:
     message_count_dup = 0
     message_count_file = 0
     message_count_db = 0
+    message_count_seen = 0
 
     if args.month:
         lastMonth = datetime.datetime.now() - datetime.timedelta(days=31)
@@ -232,17 +234,34 @@ if args.exportserver:
                     folder_doc = {
                         'name': folder.path,
                         'delim': folder.root,
-                        'flags': ''
+                        'flags': '',
+                        'last_source_uid': 0
                     }
                     result = folder_collection.insert_one(folder_doc)
                     folder.dbID = result.inserted_id
                     print(f"\tFolder insert result: {result}")
+            
+            start_uid = 0
+            thisquery = query
+            if 'last_source_uid' in result:
+                start_uid = int(result['last_source_uid'])
+            if start_uid > 0:
+                print(f"Starting UID for {folder.path}: {start_uid}")
+                thisquery = AND(query, uid=UidRange(start_uid, '*'))
 
-            if folder.path.lower() in [ 'deleted messages', 'trash', 'junk', 'ads', 'web forms', 'inbox/archive' ]:
+            if folder.path.lower() in [ 'deleted messages', 'trash', 'junk', 'ads', 'web forms', 'inbox/archive', 'recoverable items' ]:
                 print(f"Skipping folder {folder.path}")
                 continue
 
-            for msg in mailbox.fetch(query):
+            for msg in mailbox.fetch(thisquery, mark_seen=False):
+                if int(msg.uid) <= start_uid:
+                    message_count_seen += 1
+                    if message_count_seen % 100 == 0:
+                        print(f"{message_count_seen}/{msg.uid}", end='')
+                    else:
+                        print('.', end='', flush=True)
+                    continue
+
                 print(f"Msg UID: {msg.uid}, folder: {folder.path}, date: {msg.date}, subj: '{msg.subject}', len: {len(msg.text or msg.html)}")
 
                 messageid, created = getMessageID(msg)
@@ -289,6 +308,11 @@ if args.exportserver:
                 if is_dup:
                     message_count_dup += 1
                     message_count += 1
+
+                    # update last seen UID on folder
+                    result = folder_collection.update_one({ '_id': folder.dbID }, { '$set': {'last_source_uid': int(msg.uid)} })
+                    # ignore result...
+
                     continue
                 else:
                     from_addr = { }
@@ -327,7 +351,6 @@ if args.exportserver:
 
                         msg_doc['message_file'] = filename
 
-                        #XXX TODO: skip if message file already in collection
                         msg_rec = email_collection.find_one({ 'message_file': filename })
                         if msg_rec:
                             print(f"\tExisting record found: {msg_rec['_id']} (by message filename)")
@@ -345,6 +368,10 @@ if args.exportserver:
 
                     result = email_collection.insert_one(msg_doc)
                     #print(f"\tInsert result: {result}")
+
+                    # update last seen UID on folder
+                    result = folder_collection.update_one({ '_id': folder.dbID }, { '$set': {'last_source_uid': int(msg.uid)} })
+                    # ignore result...
 
                 message_count += 1
 
