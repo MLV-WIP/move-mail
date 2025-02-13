@@ -110,7 +110,6 @@ def summarize():
     print(f"duplicates: {message_count_dup}")
     print(f"moved (large): {message_count_file}")
     print(f"moved (small): {message_count_db}")
-    print(f"messages previously seen: {message_count_seen}")
 
 
 def ctrlcHandler(sig, frame):
@@ -195,7 +194,6 @@ if args.exportserver:
     message_count_dup = 0
     message_count_file = 0
     message_count_db = 0
-    message_count_seen = 0
 
     if args.month:
         lastMonth = datetime.datetime.now() - datetime.timedelta(days=31)
@@ -255,11 +253,7 @@ if args.exportserver:
 
             for msg in mailbox.fetch(thisquery, mark_seen=False):
                 if int(msg.uid) <= start_uid:
-                    message_count_seen += 1
-                    if message_count_seen % 100 == 0:
-                        print(f"{message_count_seen}/{msg.uid}", end='')
-                    else:
-                        print('.', end='', flush=True)
+                    print('.', end='', flush=True)
                     continue
 
                 print(f"Msg UID: {msg.uid}, folder: {folder.path}, date: {msg.date}, subj: '{msg.subject}', len: {len(msg.text or msg.html)}")
@@ -399,14 +393,14 @@ if args.importserver:
     message_count_file = 0
     last_folder_name = ""
 
+    #query = { 'dest_uid': { '$exists': False, '$ne': [] } }
+    query = { '$or': [ { 'dest_uid': { '$exists': False } }, { 'dest_uid': "" }, { 'dest_uid': 0 } ] }
     if args.month:
         lastMonth = datetime.datetime.now() - datetime.timedelta(days=31)
-        query = { "date": {"$gt": lastMonth} }
+        query["date"] = {"$gt": lastMonth}
     elif args.week:
         lastWeek = datetime.datetime.now() - datetime.timedelta(weeks=1)
-        query = { "date": {"$gt": lastWeek} }
-    else:
-        query = { }
+        query["date"] = {"$gt": lastWeek}
 
     userpass = getpass.getpass()
     with MailBox(mailServer).login(username, userpass) as mailbox:
