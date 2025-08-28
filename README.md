@@ -133,4 +133,8 @@ Progress is displayed in real-time with message counts and folder status updates
 
 AI (ChatGPT) was used to assist in writing database queries and some python library API calls. The rest of the code was written by hand using iterative development on live servers.
 
+Not shown: index structure of mongoDB to facilitate efficient operation with this app. Guidelines: index the things
+we query -- use compounds indexes where it makes sense; only index what's necessary -- do not over-index because
+indexes can slow down writes.
+
 AI (Claude Code) was used to generate the README based on guided prompts and analysis of the code.

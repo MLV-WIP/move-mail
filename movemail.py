@@ -9,6 +9,17 @@ from pymongo import MongoClient
 
 DATA_FILE_PATH = '/Volumes/storage/save/michaelv/mailstore/msgs'
 
+# Configuration constants
+MAX_MESSAGE_SIZE_BYTES = 1 * 1024 * 1024  # 1MB threshold for storing messages as files vs database
+SKIP_FOLDERS = ['deleted messages', 'trash', 'junk', 'ads', 'web forms', 'inbox/archive', 'recoverable items']
+MAIL_COLLECTION_NAME = 'mail'
+FOLDER_COLLECTION_NAME = 'folder'
+
+# Regex patterns
+RE_UID = re.compile("[(]UID +(\d+)")
+RE_ADDRHOST = re.compile("([^@]+)@([^>]+)")
+RE_NEW_UID = re.compile('^\[ *(\w+) +(\d+) +(\d+) *\]')
+
 
 class MailFolder:
     def __init__(self, root, path):
@@ -58,8 +69,6 @@ class Failure:
 failures = [ ]
 
 
-RE_UID = re.compile("[(]UID +(\d+)")
-
 def parseUID(data):
     groups = RE_UID.search(data)
     if groups:
@@ -67,8 +76,6 @@ def parseUID(data):
         return uid
     raise f"Unable to parse UID string '{data}'"
 
-
-RE_ADDRHOST = re.compile("([^@]+)@([^>]+)")
 
 def getMessageID(msg):
     if 'message-id' not in msg.headers:
@@ -172,8 +179,8 @@ Failure.outfile = open(f"./failures_{safe_username}.txt", "wt")
 database_name = f"email_{safe_username}"
 client = MongoClient()
 db = client[database_name]
-email_collection = db['mail']
-folder_collection = db['folder']
+email_collection = db[MAIL_COLLECTION_NAME]
+folder_collection = db[FOLDER_COLLECTION_NAME]
 
 
 signal.signal(signal.SIGINT, ctrlcHandler)
@@ -247,7 +254,7 @@ if args.exportserver:
                 print(f"Starting UID for {folder.path}: {start_uid}")
                 thisquery = AND(query, uid=UidRange(start_uid, '*'))
 
-            if folder.path.lower() in [ 'deleted messages', 'trash', 'junk', 'ads', 'web forms', 'inbox/archive', 'recoverable items' ]:
+            if folder.path.lower() in SKIP_FOLDERS:
                 print(f"Skipping folder {folder.path}")
                 continue
 
@@ -330,7 +337,7 @@ if args.exportserver:
                         'msg_hash': msg_hash
                     }
 
-                    if len(raw_msg) > 1 * 1024 * 1024:
+                    if len(raw_msg) > MAX_MESSAGE_SIZE_BYTES:
                         # large message and/or attachments; save to file
                         filename = f"{msg_hash}.eml"
                         filepath = f"{DATA_FILE_PATH}/{filename}"
@@ -378,8 +385,6 @@ mailFolders.clear()
 #
 # import mail TO mail server FROM database
 #
-
-RE_NEW_UID = re.compile('^\[ *(\w+) +(\d+) +(\d+) *\]')
 
 if args.importserver:
     mailServer = args.importserver
